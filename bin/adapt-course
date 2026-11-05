@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# 用法: bin/adapt-course <命令> [参数...]
+# 说明: ego-browser 不传递命令行参数，故把参数写入临时文件，由引导脚本读取。
+set -uo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ARGS_FILE="$(mktemp -t adapt-course-args)"
+BOOT_FILE="$(mktemp -t adapt-course-boot).mjs"
+printf '%s\n' "$@" > "$ARGS_FILE"
+cat > "$BOOT_FILE" <<BOOT
+import fs from "node:fs/promises";
+const argv = (await fs.readFile("$ARGS_FILE", "utf8")).split("\n").filter((l) => l !== "");
+const { main } = await import("$ROOT/src/main.mjs");
+await main({ argv });
+BOOT
+ego-browser nodejs < "$BOOT_FILE"
+code=$?
+rm -f "$ARGS_FILE" "$BOOT_FILE"
+exit $code

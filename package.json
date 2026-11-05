@@ -1,0 +1,10 @@
+{
+  "name": "adapt-course",
+  "private": true,
+  "type": "module",
+  "description": "adapt.fifedu.com 课程媒体与练习批处理 CLI（ego-browser 驱动）",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "selftest": "./bin/adapt-course selftest"
+  }
+}
