@@ -1,6 +1,6 @@
 ---
 name: adapt-course
-description: adapt.fifedu.com 课程批处理：扫描课程树、用站点 saveVideoNode 完成视频/PPT、按页面逐题做练习。适用于“刷课/完成课程”“马原等课程进度推进”“练习逐题作答”类请求。
+description: adapt.fifedu.com 课程批处理：扫描课程树、用站点 saveVideoNode 完成视频/PPT、用 getBatchNo/next/check 接口批量完成练习（UI 逐题兜底）。适用于“刷课/完成课程”“马原等课程进度推进”“练习逐题作答”类请求。
 ---
 
 # adapt-course
@@ -12,7 +12,8 @@ description: adapt.fifedu.com 课程批处理：扫描课程树、用站点 save
 ## 何时用
 
 - 需要把某门课程的**视频/PPT 学习活动**标记完成。
-- 需要**逐题完成练习**（题目必须由模型读题判断，工具只负责交互）。
+- 需要**批量完成练习**（`practice run` 走站点接口并发作答，100% 按站点 answerArray 提交）。
+- 需要**逐题交互完成练习**（UI 兜底模式，题目由模型读题判断）。
 - 需要核对课程完成度（`targetNumber` / `studiedNumber`）。
 
 不适用：绕过登录、批量导出题库/答案、修改他人进度。
@@ -30,7 +31,8 @@ cd <project>
 ./bin/adapt-course media             # 批量完成媒体（幂等，可 --limit/--dry-run）
 ./bin/adapt-course verify            # 全量二次校验 + 目标计数
 ./bin/adapt-course practice list     # 待做练习
-./bin/adapt-course practice open     # 打开下一个未完成练习并输出首题
+./bin/adapt-course practice run      # 批量完成全部待做练习（--limit N --concurrency 3）
+./bin/adapt-course practice open     # 打开下一个未完成练习并输出首题（UI 兜底）
 ./bin/adapt-course practice answer --indices 0,2   # 或 --choice A,C
 ./bin/adapt-course practice hint                    # 仅在一次再判断仍不确定时；会显示 [答案]
 ```
@@ -43,6 +45,9 @@ cd <project>
 | `GET /adapt-web/courseApi/activityCardDetail?courseId=&chapterId=` | 章节活动卡 | `learningArray`、`practiceArray`；完成判定 `completedFlag===1` 或 `studyProgress===100` |
 | `GET /adapt-web/activityApi/getExercisesList?...&activityType=272001&type=0&taskId=` | 学习活动详情 | `resourceType`（`275002`=视频、`275003`=PPT）、`resourceId`、`videoTotalTime`、`videoStudyTime`、`studyStatus`（`271003`=已完成） |
 | `POST /adapt-web/activityApi/saveVideoNode` | 媒体完成上报 | `courseId/chapterId/activityId/resourceId/resourceName/resourceType/videoStudyTime/videoTotalTime` |
+| `GET /adapt-web/activityApi/getBatchNo?courseId=&activityId=&chapterId=&vertexId=` | 开始练习批次 | `data`=batchNo |
+| `GET /adapt-web/questionApi/next?...&batchNo=&questionId=&ifForce=0&type=2` | 取下一题 | `data.questionId/typeName/answerArray`（answerArray 即正确答案） |
+| `POST /adapt-web/questionApi/check` | 提交答案 | body `{activityId,courseId,batchNo,userAnswerJson:{questionId,userAnswer}}`；`data.dbList[0].result===1` 正确，`data.nextQuestionId` 推进（`-1`/空结束） |
 
 只看 `learningArray` 做媒体；媒体类型只认上述两个 `resourceType`，不要按文件名猜。
 
@@ -59,7 +64,22 @@ cd <project>
 
 已校准案例：已完成视频接口值 257，实测 257.28 → `ceil` 后一致。
 
-## 练习流程（模型判断 + 页面控件）
+## 练习批刷流程（接口，快）
+
+```text
+practice list（并发取卡片）→ 筛选未完成练习
+  → 并发（默认 3）单个练习：
+      getBatchNo → 循环 [next(questionId) 取 answerArray → check 提交 → nextQuestionId 推进]
+      → 结束回查卡片 completedFlag===1 || studyProgress===100 记 ok
+  → 结果追加 state/practice.jsonl；401/403 抛 AuthError 中止所有后续写入
+```
+
+- `answerArray` 中纯数字串转 `Number`（选项下标），字母（如 `"A"`）原样保留；空/缺失时停止该活动并标 `needsManual`，不提交。
+- `nextQuestionId` 为 `-1` 或空即活动结束；单活动最多 200 题上限。
+- 回查卡片未通过同样标 `needsManual`；`practice run` 幂等，重跑按服务端卡片状态跳过已完成项。
+- 题目答案只用于本次请求，不额外落盘答案内容；`state/practice.jsonl` 仅记录题数/对错统计与校验结果。
+
+## 练习流程（UI 兜底：模型判断 + 页面控件）
 
 ```text
 open（goto + reload + 点“开始练习”）
@@ -104,9 +124,8 @@ open（goto + reload + 点“开始练习”）
 ## 安全边界
 
 - `sessionStorage` 的 `adaptEncryptionData` / `adaptAuthorization` 只在同源页面请求头里使用；不打印、不落盘、不写日志。
-- 练习进度只由页面按钮产生；不直接调用 `/questionApi/next|check|submit`、`/activityApi/getBatchNo`，不请求答案历史接口。
-- 401/403 一律中止写入并报告，不清理 cookie/缓存绕过。
+- 批刷模式仅通过站点自身接口 `getBatchNo → next → check` 完成当前练习，不请求答案历史接口、不写入无关字段；UI 模式只由页面按钮产生进度。401/403 或 HTTP 200 的登录页 HTML 一律按登录失效中止写入并报告，不清理 cookie/缓存绕过。
 
 ## 结果口径
 
-只用非敏感字段汇报：媒体 `activityId/类型/completeValue/state`；练习 `chapter/activityId/题号/状态`；总目标 `studiedNumber/targetNumber`；`needsManual` 单列说明原因。
+只用非敏感字段汇报：媒体 `activityId/类型/completeValue/state`；练习 `chapter/activityId/题数/对错/状态`；总目标 `studiedNumber/targetNumber`；`needsManual` 单列说明原因。不输出 `answerArray` 原文。

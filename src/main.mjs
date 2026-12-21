@@ -6,6 +6,23 @@ import { readQuestion } from "./lib/ui.mjs";
 
 const print = (v) => console.log(JSON.stringify(v, null, 1));
 
+async function pickPage(task, cfg) {
+  const tabs = await task.tabs();
+  const siteTabs = tabs.filter((t) => typeof t.url === "string" && t.url.startsWith(cfg.baseUrl));
+  for (const tab of siteTabs) {
+    const page = task.page(tab.label);
+    const hasCreds = await page
+      .evaluate(() => !!(sessionStorage.getItem("adaptEncryptionData") && sessionStorage.getItem("adaptAuthorization")))
+      .catch(() => false);
+    if (hasCreds) return page;
+  }
+  const onSite = siteTabs.find((t) => t.active) ?? siteTabs[0];
+  if (onSite?.label) return task.page(onSite.label);
+  const httpTab = tabs.find((t) => t.openedBy === "agent" && typeof t.url === "string" && /^https?:/.test(t.url));
+  if (httpTab?.label) return task.page(httpTab.label);
+  return await task.newPage();
+}
+
 async function ensureOnSite(page, cfg) {
   const url = await page.url();
   if (!url.startsWith(cfg.baseUrl)) {
@@ -53,6 +70,11 @@ async function practiceCmd(page, cfg, { sub, flags }) {
     const list = await practice.pending(page, cfg);
     return { pending: list.length, items: list.slice(0, Number(flags.limit ?? 20)) };
   }
+  if (sub === "run") {
+    const limit = flags.limit === undefined ? Infinity : Number(flags.limit);
+    const concurrency = flags.concurrency === undefined ? 3 : Number(flags.concurrency);
+    return await practice.runBatch(page, cfg, { limit, concurrency });
+  }
   if (sub === "open") return await practice.openNext(page, cfg, flags.activity);
   if (sub === "answer") {
     const raw = flags.indices ?? flags.choice;
@@ -69,19 +91,19 @@ async function practiceCmd(page, cfg, { sub, flags }) {
     if (!cur) return { error: "没有进行中的练习" };
     return await practice.verifyOne(page, cfg, cur.chapterId, cur.activityId);
   }
-  throw new Error(`未知 practice 子命令：${sub}（list|open|answer|hint|verify）`);
+  throw new Error(`未知 practice 子命令：${sub}（list|run|open|answer|hint|verify）`);
 }
 
 export async function main({ argv = [] } = {}) {
   const { sub, argv: rest, flags } = parseArgs(argv);
   const cfg = await loadConfig(flags.space ? { taskSpaceName: flags.space } : {});
   if (!sub || sub === "help") {
-    print({ commands: ["selftest", "scan", "media [--limit N] [--dry-run]", "verify", "practice list|open|answer|hint|verify", "close"] });
+    print({ commands: ["selftest", "scan", "media [--limit N] [--dry-run]", "verify", "practice list|run|open|answer|hint|verify", "close"] });
     return;
   }
   try {
     const task = await taskSpace(cfg.taskSpaceName);
-    const page = task.page("p1");
+    const page = await pickPage(task, cfg);
     await ensureOnSite(page, cfg);
     if (sub === "selftest") return print(await selftest(page, cfg));
     if (sub === "scan") return print(await scanCmd(page, cfg));

@@ -1,6 +1,15 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { getCard, getChapterTree, isDone } from "./api.mjs";
+import {
+  AuthError,
+  checkQuestion,
+  getBatchNo,
+  getCard,
+  getChapterTree,
+  isDone,
+  mapPool,
+  nextQuestion,
+} from "./api.mjs";
 import { answerOnce, isReport, isWrong, openHint, openPractice, readQuestion, SUPPORTED_TYPES } from "./ui.mjs";
 
 const resultsFile = (cfg) => path.join(cfg.stateDir, "practice.jsonl");
@@ -18,8 +27,8 @@ export async function results(cfg) { return await readJsonl(resultsFile(cfg)); }
 export async function pending(page, cfg) {
   const leaves = [];
   const tree = await getChapterTree(page, cfg);
-  for (const leaf of tree.leaves) {
-    const card = await getCard(page, cfg, leaf.chapterId);
+  const cards = await mapPool(tree.leaves, 6, async (leaf) => ({ leaf, card: await getCard(page, cfg, leaf.chapterId) }));
+  for (const { leaf, card } of cards) {
     for (const a of card.practice) {
       if (!isDone(a)) leaves.push({ chapterId: leaf.chapterId, chapterName: leaf.chapterName, activityId: String(a.activityId), activityName: a.activityName });
     }
@@ -78,6 +87,106 @@ export async function answerStep(page, cfg, { indices = [], fills = [] }) {
   const ok = card.found && (card.completedFlag === 1 || Number(card.studyProgress) === 100);
   await fsp.appendFile(resultsFile(cfg), JSON.stringify({ activityId: cur.activityId, chapterId: cur.chapterId, chapterName: cur.chapterName, ok, card }) + "\n");
   return { phase: "activity-done", activityId: cur.activityId, ok, card, remaining: (await pending(page, cfg)).length };
+}
+
+// 题面接口 answerArray 里的数字串（选项下标）转数字，字母答案原样保留。
+export function normalizeAnswers(answerArray) {
+  if (!Array.isArray(answerArray)) return [];
+  return answerArray.map((x) => (/^\d+$/.test(String(x)) ? Number(x) : x));
+}
+
+const MAX_QUESTIONS = 200;
+
+// 接口批刷单个活动：getBatchNo → next(取 answerArray) → check 循环 → 回查卡片。
+export async function solveActivity(page, cfg, item) {
+  const rec = {
+    activityId: item.activityId,
+    chapterId: item.chapterId,
+    chapterName: item.chapterName,
+    activityName: item.activityName,
+    questions: 0,
+    correct: 0,
+    wrong: 0,
+    ok: false,
+  };
+  const batch = await getBatchNo(page, cfg, item);
+  if (batch?.status !== 1 || !batch?.data) {
+    rec.error = `getBatchNo 失败: status=${batch?.status}`;
+    rec.needsManual = true;
+    return rec;
+  }
+  const batchNo = String(batch.data);
+  let questionId = "";
+  for (let i = 0; i < MAX_QUESTIONS; i++) {
+    const next = await nextQuestion(page, cfg, { activityId: item.activityId, batchNo, questionId });
+    const q = next?.data;
+    if (!q?.questionId) break;
+    const userAnswer = normalizeAnswers(q.answerArray);
+    if (!userAnswer.length) {
+      rec.error = `answerArray 缺失: ${q.typeName ?? "unknown"}`;
+      rec.needsManual = true;
+      break;
+    }
+    const chk = await checkQuestion(page, cfg, {
+      activityId: item.activityId,
+      batchNo,
+      questionId: q.questionId,
+      userAnswer,
+    });
+    rec.questions++;
+    if (Number(chk?.data?.dbList?.[0]?.result) === 1) rec.correct++;
+    else rec.wrong++;
+    const nextId = String(chk?.data?.nextQuestionId ?? "");
+    if (!nextId || nextId === "-1") break;
+    questionId = nextId;
+  }
+  if (!rec.error) {
+    const card = await verifyOne(page, cfg, item.chapterId, item.activityId);
+    rec.card = card;
+    rec.ok = card.found && (card.completedFlag === 1 || Number(card.studyProgress) === 100);
+    if (!rec.ok) rec.needsManual = true;
+  }
+  return rec;
+}
+
+// 批量完成所有未完成练习。每条结果追加到 practice.jsonl（幂等审计）；401/403 立即中止写入。
+export async function runBatch(page, cfg, { limit = Infinity, concurrency = 3 } = {}) {
+  const list = await pending(page, cfg);
+  const queue = Number.isFinite(limit) && limit > 0 ? list.slice(0, limit) : list;
+  if (!queue.length) return { planned: 0, completed: 0, needsManual: 0, failed: 0, remaining: 0, records: [] };
+  const records = await mapPool(queue, concurrency, async (item) => {
+    let rec;
+    try {
+      rec = await solveActivity(page, cfg, item);
+    } catch (err) {
+      if (err instanceof AuthError) throw err;
+      rec = {
+        activityId: item.activityId,
+        chapterId: item.chapterId,
+        chapterName: item.chapterName,
+        activityName: item.activityName,
+        questions: 0,
+        correct: 0,
+        wrong: 0,
+        ok: false,
+        needsManual: true,
+        error: err?.message ?? String(err),
+      };
+    }
+    await fsp.appendFile(resultsFile(cfg), JSON.stringify(rec) + "\n");
+    return rec;
+  });
+  const completed = records.filter((r) => r.ok).length;
+  const needsManual = records.filter((r) => !r.ok && r.needsManual).length;
+  const failed = records.filter((r) => !r.ok && !r.needsManual).length;
+  return {
+    planned: queue.length,
+    completed,
+    needsManual,
+    failed,
+    remaining: (await pending(page, cfg)).length,
+    records,
+  };
 }
 
 // 提示会直接给出 [答案]：仅在模型再判断仍不确定时调用，调用方需记录 usedHint。
